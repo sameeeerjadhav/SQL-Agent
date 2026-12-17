@@ -14,9 +14,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 try:
-    from .agent import run_sql_agent
+    from .agent import run_sql_agent, execute_sql_commands
+    from .db import get_engine
 except ImportError:
-    from agent import run_sql_agent
+    from agent import run_sql_agent, execute_sql_commands
+    from db import get_engine
 
 # 1. Initialize the FastAPI app
 app = FastAPI(title="AI SQL Workbench API")
@@ -37,7 +39,7 @@ if not DATABASE_URL:
     DATABASE_URL = "sqlite:///:memory:"
 
 # Create main engine for User Management
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+engine = get_engine(DATABASE_URL)  # pooled, tuned for remote DBs (keepalive/recycle)
 
 def get_user_db_path(user_email: str = None) -> str:
     """
@@ -192,8 +194,7 @@ def health_check(user_email: Optional[str] = None, connection_uri: Optional[str]
 
     # Check Connectivity
     try:
-        temp_engine = create_engine(db_target)
-        inspector = inspect(temp_engine)
+        inspector = inspect(get_engine(db_target))
         table_names = inspector.get_table_names() # This respects search_path for Postgres!
         table_count = len(table_names)
         status_msg = "Datalk Backend & Database Ready"
@@ -226,8 +227,7 @@ def get_schema(request: SchemaRequest):
         else:
             db_target = get_user_db_path(request.user_email)
 
-        engine = create_engine(db_target)
-        inspector = inspect(engine)
+        inspector = inspect(get_engine(db_target))
              
         if request.table_name:
             # Generic column fetch
@@ -267,13 +267,11 @@ def ask_ai(request: QueryRequest):
         }
 
 @app.post("/execute")
-async def execute_sql(request: ExecuteRequest):
+def execute_sql(request: ExecuteRequest):
+    # NOTE: plain `def` (not `async def`) so FastAPI runs this blocking DB work in
+    # its threadpool instead of freezing the event loop (which stalled login etc.).
     print(f"DEBUG: /execute called. URI present: {bool(request.connection_uri)}")
-    try:
-        from .agent import execute_sql_commands
-    except ImportError:
-        from agent import execute_sql_commands
-        
+
     # Determine DB Source
     if request.connection_uri:
         db_target = request.connection_uri

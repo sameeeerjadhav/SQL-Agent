@@ -5,14 +5,15 @@ import pandas as pd
 import json
 import google.generativeai as genai
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text, inspect
+import hashlib
+import time
+from concurrent.futures import ThreadPoolExecutor
+from sqlalchemy import text, inspect
 
-# Helper to normalize URI
-def get_db_uri(path_or_uri):
-    if "://" not in path_or_uri:
-        # Assume SQLite file path
-        return f"sqlite:///{path_or_uri}"
-    return path_or_uri
+try:
+    from .db import get_engine, get_db_uri
+except ImportError:
+    from db import get_engine, get_db_uri
 
 # Check backend/.env first, then root .env
 backend_env = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
@@ -39,18 +40,36 @@ print("DEBUG: GOOGLE_API_KEY FOUND.")
 # Configure GenAI
 genai.configure(api_key=api_key)
 
-# Use 'gemini-2.0-flash' as it appeared in the available models list
-MODEL_NAME = "gemini-flash-latest" 
+# "gemini-flash-latest" points at a "thinking" model, which is noticeably slower.
+# Default to a fast non-thinking model; override with GEMINI_MODEL in .env.
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+FALLBACK_MODEL_NAME = "gemini-flash-latest"
 print(f"DEBUG: Initializing GenerativeModel with {MODEL_NAME}...")
 model = genai.GenerativeModel(MODEL_NAME)
+_fallback_model = None
 print("DEBUG: GenerativeModel Initialized.")
+
+
+def generate_with_fallback(prompt, generation_config):
+    """Call the primary model; if it isn't available for this key, use the fallback."""
+    global model, _fallback_model
+    try:
+        return model.generate_content(prompt, generation_config=generation_config)
+    except Exception as e:
+        msg = str(e)
+        if ("404" in msg or "not found" in msg.lower()) and MODEL_NAME != FALLBACK_MODEL_NAME:
+            print(f"DEBUG: Model {MODEL_NAME} unavailable, falling back to {FALLBACK_MODEL_NAME}")
+            if _fallback_model is None:
+                _fallback_model = genai.GenerativeModel(FALLBACK_MODEL_NAME)
+            model = _fallback_model
+            return model.generate_content(prompt, generation_config=generation_config)
+        raise
 
 def execute_sql_commands(sql_command: str, db_path: str):
     """
     Executes SQL using SQLAlchemy to support multiple dialects (SQLite, Postgres).
     """
-    db_uri = get_db_uri(db_path)
-    engine = create_engine(db_uri, pool_pre_ping=True)
+    engine = get_engine(db_path)  # pooled & reused across requests
     datasets = []
     
     import sqlparse
@@ -75,6 +94,7 @@ def execute_sql_commands(sql_command: str, db_path: str):
                             "sql": stmt
                         })
                     except Exception as e:
+                         conn.rollback()
                          # Attempt to capture error
                          datasets.append({
                             "type": "error",
@@ -86,6 +106,7 @@ def execute_sql_commands(sql_command: str, db_path: str):
                     try:
                         result = conn.execute(text(stmt))
                         conn.commit()
+                        invalidate_schema_cache(db_path)  # DDL/DML may change the schema/samples
                         datasets.append({
                             "type": "message",
                             "data": [{
@@ -95,6 +116,7 @@ def execute_sql_commands(sql_command: str, db_path: str):
                             "sql": stmt
                         })
                     except Exception as e:
+                        conn.rollback()
                         datasets.append({
                             "type": "error",
                             "data": [{"error": str(e)}],
@@ -106,8 +128,6 @@ def execute_sql_commands(sql_command: str, db_path: str):
              "data": [{"error": f"Connection/Engine Error: {str(e)}"}],
              "sql": "Global"
         })
-    finally:
-        engine.dispose()
         
     return datasets
 
@@ -115,69 +135,82 @@ def execute_sql_commands(sql_command: str, db_path: str):
 SCHEMA_CACHE = {}
 CACHE_TTL = 300  # 5 minutes
 
+MAX_SCHEMA_TABLES = 25  # keep the prompt (and the work to build it) bounded
+
+
+def _cache_key(db_path):
+    # Hash so DB passwords never sit in dict keys / logs
+    return hashlib.sha256(get_db_uri(db_path).encode()).hexdigest()
+
+
+def invalidate_schema_cache(db_path):
+    SCHEMA_CACHE.pop(_cache_key(db_path), None)
+
+
+def _fetch_sample(engine, table):
+    """Fetch sample rows on its own pooled connection (so it can run in parallel)."""
+    try:
+        quoted = table.replace('"', '""')
+        with engine.connect() as conn:
+            df = pd.read_sql_query(text(f'SELECT * FROM "{quoted}" LIMIT 3'), conn)
+        return df.to_csv(index=False)[:1500]
+    except Exception:
+        return "Could not fetch samples."
+
+
 def get_schema_with_samples(db_path):
     """
     Fetches schema info AND 3 sample rows for each table to give the AI context.
-    Uses generic SQLAlchemy via LangChain utilities or direct inspection.
-    Cached for performance.
+    Cached for performance; columns are fetched in bulk and samples in parallel.
     """
-    import time
-    
-    # Check Cache
-    if db_path in SCHEMA_CACHE:
-        entry = SCHEMA_CACHE[db_path]
-        if time.time() - entry['timestamp'] < CACHE_TTL:
-            print(f"DEBUG: Using cached schema for {db_path}")
-            return entry['schema']
-    
-    print(f"DEBUG: Cache miss/expired. Fetching schema for {db_path}...")
-    db_uri = get_db_uri(db_path)
-    engine = create_engine(db_uri, pool_pre_ping=True)
-    
+    key = _cache_key(db_path)
+    entry = SCHEMA_CACHE.get(key)
+    if entry and time.time() - entry['timestamp'] < CACHE_TTL:
+        print("DEBUG: Using cached schema")
+        return entry['schema']
+
+    print("DEBUG: Schema cache miss/expired. Fetching schema...")
+    engine = get_engine(db_path)
+
     try:
         inspector = inspect(engine)
-        table_names = inspector.get_table_names()
+        table_names = inspector.get_table_names()[:MAX_SCHEMA_TABLES]
+
+        # One bulk query for all columns (SQLAlchemy 2.x); fall back to per-table.
+        columns_by_table = {}
+        try:
+            multi = inspector.get_multi_columns()
+            for (_schema, tname), cols in multi.items():
+                columns_by_table[tname] = cols
+        except Exception:
+            pass
+        for table in table_names:
+            if table not in columns_by_table:
+                columns_by_table[table] = inspector.get_columns(table)
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            samples = list(pool.map(lambda t: _fetch_sample(engine, t), table_names))
+
         schema_str = ""
-
-        with engine.connect() as conn:
-            for table in table_names:
-                cols_info = inspector.get_columns(table)
-                col_desc = ", ".join(
-                    f"{col['name']} {col['type']}" for col in cols_info
-                )
-                schema_str += f"Table {table} ({col_desc})\n"
-
-                try:
-                    quoted = table.replace('"', '""')
-                    df = pd.read_sql_query(text(f'SELECT * FROM "{quoted}" LIMIT 3'), conn)
-                    samples_str = df.to_csv(index=False)[:1500]
-                except Exception:
-                    samples_str = "Could not fetch samples."
-
-                schema_str += f"Sample Data:\n{samples_str}\n"
-                schema_str += "------------------------------------------------\n"
+        for table, samples_str in zip(table_names, samples):
+            col_desc = ", ".join(
+                f"{col['name']} {col['type']}" for col in columns_by_table.get(table, [])
+            )
+            schema_str += f"Table {table} ({col_desc})\n"
+            schema_str += f"Sample Data:\n{samples_str}\n"
+            schema_str += "------------------------------------------------\n"
 
         final_schema = schema_str if schema_str else "No tables found."
-        
-        # Update Cache
-        SCHEMA_CACHE[db_path] = {
-            'timestamp': time.time(),
-            'schema': final_schema
-        }
-        
+        SCHEMA_CACHE[key] = {'timestamp': time.time(), 'schema': final_schema}
         return final_schema
     except Exception as e:
         return f"Error fetching schema: {str(e)}"
-    finally:
-        engine.dispose()
 
 def run_sql_agent(user_query: str, db_path: str, history: list = [], safe_mode: bool = False):
     """
     Professional SQL Agent using Google Gemini (Direct SDK).
     """
     print(f"DEBUG: run_sql_agent called with query: {user_query}")
-    print(f"DEBUG: DB Path: {db_path}")
-
     try:
         schema_info = get_schema_with_samples(db_path)
     except Exception as e:
@@ -250,10 +283,7 @@ Your goal is to help the user manage their database and understand their data.
                 response_mime_type="application/json"  # Enforce JSON if supported by model
             )
 
-            response = model.generate_content(
-                current_prompt,
-                generation_config=generation_config
-            )
+            response = generate_with_fallback(current_prompt, generation_config)
             
             print(f"DEBUG: SDK Response received.")
             
