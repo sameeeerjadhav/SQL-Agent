@@ -40,30 +40,48 @@ print("DEBUG: GOOGLE_API_KEY FOUND.")
 # Configure GenAI
 genai.configure(api_key=api_key)
 
-# "gemini-flash-latest" points at a "thinking" model, which is noticeably slower.
-# Default to a fast non-thinking model; override with GEMINI_MODEL in .env.
-MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
-FALLBACK_MODEL_NAME = "gemini-flash-latest"
-print(f"DEBUG: Initializing GenerativeModel with {MODEL_NAME}...")
-model = genai.GenerativeModel(MODEL_NAME)
-_fallback_model = None
-print("DEBUG: GenerativeModel Initialized.")
+# Models are tried in order. Each Gemini model has its OWN quota, so when one is
+# rate-limited (429) or unavailable (404) we move on to the next.
+# Override the whole list with GEMINI_MODELS="modelA,modelB" (or the first one with GEMINI_MODEL).
+_default_models = ["gemini-2.0-flash", "gemini-flash-latest", "gemini-2.5-flash", "gemini-flash-lite-latest"]
+_env_models = os.environ.get("GEMINI_MODELS") or os.environ.get("GEMINI_MODEL")
+MODEL_CHAIN = (
+    [m.strip() for m in _env_models.split(",") if m.strip()] if _env_models else _default_models
+)
+print(f"DEBUG: Gemini model chain: {MODEL_CHAIN}")
+
+_models = {}          # name -> GenerativeModel
+_cooldown_until = {}  # name -> timestamp until which we skip it (after quota/404)
+COOLDOWN_SECONDS = 60
+
+
+def _get_model(name):
+    if name not in _models:
+        _models[name] = genai.GenerativeModel(name)
+    return _models[name]
+
+
+def _is_skippable_error(msg: str) -> bool:
+    low = msg.lower()
+    return any(k in low for k in ("429", "resourceexhausted", "quota", "404", "not found"))
 
 
 def generate_with_fallback(prompt, generation_config):
-    """Call the primary model; if it isn't available for this key, use the fallback."""
-    global model, _fallback_model
-    try:
-        return model.generate_content(prompt, generation_config=generation_config)
-    except Exception as e:
-        msg = str(e)
-        if ("404" in msg or "not found" in msg.lower()) and MODEL_NAME != FALLBACK_MODEL_NAME:
-            print(f"DEBUG: Model {MODEL_NAME} unavailable, falling back to {FALLBACK_MODEL_NAME}")
-            if _fallback_model is None:
-                _fallback_model = genai.GenerativeModel(FALLBACK_MODEL_NAME)
-            model = _fallback_model
-            return model.generate_content(prompt, generation_config=generation_config)
-        raise
+    """Try each model in MODEL_CHAIN until one answers; skip ones that are over quota."""
+    now = time.time()
+    candidates = [m for m in MODEL_CHAIN if _cooldown_until.get(m, 0) <= now] or MODEL_CHAIN
+    last_exc = None
+    for name in candidates:
+        try:
+            return _get_model(name).generate_content(prompt, generation_config=generation_config)
+        except Exception as e:
+            last_exc = e
+            if _is_skippable_error(str(e)):
+                print(f"DEBUG: Model {name} unavailable/over quota, trying next. ({str(e)[:120]})")
+                _cooldown_until[name] = time.time() + COOLDOWN_SECONDS
+                continue
+            raise
+    raise last_exc
 
 def execute_sql_commands(sql_command: str, db_path: str):
     """
