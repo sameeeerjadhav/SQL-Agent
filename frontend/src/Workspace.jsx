@@ -293,9 +293,11 @@ export const Workspace = () => {
         setIsLoading(true);
 
         try {
-            const history = messages.map(msg => ({
+            // Include the SQL that was run so the AI can resolve "this table", "it", "that query"
+            const history = messages.slice(-8).map(msg => ({
                 role: msg.role,
-                content: msg.content
+                content: msg.content,
+                sql: msg.sql && msg.sql !== 'N/A' ? msg.sql : undefined
             }));
 
             console.log("Sending prompt:", text, "User:", user.email);

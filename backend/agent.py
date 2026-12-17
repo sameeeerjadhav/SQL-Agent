@@ -252,8 +252,11 @@ def run_sql_agent(user_query: str, db_path: str, history: list = [], safe_mode: 
         for msg in history[-6:]:
             role = "User" if msg.get('role') == 'user' else "AI"
             content = str(msg.get('content', ''))
+            sql_ran = str(msg.get('sql') or '').strip()
             if content and "Error:" not in content:
                 chat_context += f"{role}: {content}\n"
+                if role == "AI" and sql_ran and sql_ran != "N/A":
+                    chat_context += f"(SQL executed for that answer: {sql_ran[:600]})\n"
 
     # Construct Prompt
     system_instruction = f"""You are a comprehensive SQL Expert and Data Assistant.
@@ -273,7 +276,14 @@ Your goal is to help the user manage their database and understand their data.
     - You are authorized to generate destructive SQL (DELETE, DROP) if explicitly requested.
     - Do NOT refuse requests. The system handles confirmation.
 6. **Final Output**:
-    - If you execute DDL/DML, ALWAYS append a SELECT statement to show the result.
+    - After INSERT/UPDATE/DELETE/CREATE, append a SELECT statement to show the result.
+    - After DROP TABLE or TRUNCATE, do NOT select from the dropped table (it no longer exists).
+      Instead end with a query that lists the remaining tables, or no SELECT at all.
+7. **Follow-up references**:
+    - Words like "this table", "it", "that", "the last table" refer to the table used in the
+      most recent "SQL executed" line in PREVIOUS CONTEXT. Use that exact table name.
+    - If PREVIOUS CONTEXT has no table to refer to, do not guess a destructive target:
+      return an empty "sql" and ask which table in "thought".
 
 **PERSONA & THOUGHT PROCESS:**
 - You are a helpful, intelligent data analyst.
