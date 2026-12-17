@@ -53,6 +53,7 @@ print(f"DEBUG: Gemini model chain: {MODEL_CHAIN}")
 _models = {}          # name -> GenerativeModel
 _cooldown_until = {}  # name -> timestamp until which we skip it (after quota/404)
 COOLDOWN_SECONDS = 60
+LLM_TIMEOUT_SECONDS = 20
 
 
 def _get_model(name):
@@ -73,10 +74,19 @@ def generate_with_fallback(prompt, generation_config):
     last_exc = None
     for name in candidates:
         try:
-            return _get_model(name).generate_content(prompt, generation_config=generation_config)
+            t0 = time.time()
+            # retry=None: don't let the SDK silently retry 429s for minutes;
+            # timeout: cap each attempt so the whole chain stays under the client's 90s limit.
+            resp = _get_model(name).generate_content(
+                prompt,
+                generation_config=generation_config,
+                request_options={"retry": None, "timeout": LLM_TIMEOUT_SECONDS},
+            )
+            print(f"TIMING: Gemini {name} answered in {time.time() - t0:.1f}s")
+            return resp
         except Exception as e:
             last_exc = e
-            if _is_skippable_error(str(e)):
+            if _is_skippable_error(str(e)) or "deadline" in str(e).lower() or "timeout" in str(e).lower():
                 print(f"DEBUG: Model {name} unavailable/over quota, trying next. ({str(e)[:120]})")
                 _cooldown_until[name] = time.time() + COOLDOWN_SECONDS
                 continue
@@ -229,10 +239,12 @@ def run_sql_agent(user_query: str, db_path: str, history: list = [], safe_mode: 
     Professional SQL Agent using Google Gemini (Direct SDK).
     """
     print(f"DEBUG: run_sql_agent called with query: {user_query}")
+    t_schema = time.time()
     try:
         schema_info = get_schema_with_samples(db_path)
     except Exception as e:
         schema_info = f"Error fetching schema: {e}"
+    print(f"TIMING: schema step took {time.time() - t_schema:.1f}s")
 
     # Format history
     chat_context = ""
